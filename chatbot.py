@@ -1,38 +1,67 @@
 import os
 from dotenv import load_dotenv
 from groq import Groq
+import chromadb
+from sentence_transformers import SentenceTransformer
 
 load_dotenv()
 client = Groq()
+
 # ==========================================
-# 2. LOAD KNOWLEDGE BASE (TXT FILE)
+# 1. EMBEDDING MODEL + CHROMA INIT
 # ==========================================
-def load_knowledge(file_path="knowledge.txt"):
+embedding_model = SentenceTransformer("all-MiniLM-L6-v2")
+
+chroma_client = chromadb.PersistentClient(path="chroma_db")
+collection = chroma_client.get_or_create_collection(name="knowledge_base")
+
+
+# ==========================================
+# 2. LOAD + STORE KNOWLEDGE INTO CHROMA
+# ==========================================
+def load_and_store_knowledge(file_path="knowledge.txt"):
+    if not os.path.exists(file_path):
+        print("Knowledge file not found!")
+        return
+
     with open(file_path, "r", encoding="utf-8") as f:
-        return f.read()
+        text = f.read()
+
+    lines = [line.strip() for line in text.split("\n") if line.strip()]
+
+    print("Indexing knowledge into Chroma...")
+
+    for i, line in enumerate(lines):
+        embedding = embedding_model.encode(line).tolist()
+
+        collection.add(
+            documents=[line],
+            embeddings=[embedding],
+            ids=[f"line_{i}"]
+        )
+
+    print("Knowledge base ready!")
 
 
 # ==========================================
-# 3. RETRIEVE RELEVANT CONTEXT
+# 3. RETRIEVE CONTEXT (CHROMA VERSION)
 # ==========================================
-def retrieve_context(question, knowledge_text):
-    question_words = question.lower().split()
-    lines = knowledge_text.split("\n")
+def retrieve_context(question):
+    query_embedding = embedding_model.encode(question).tolist()
 
-    matched_lines = []
+    results = collection.query(
+        query_embeddings=[query_embedding],
+        n_results=5
+    )
 
-    for line in lines:
-        line_lower = line.lower()
+    if results and results["documents"]:
+        return "\n".join(results["documents"][0])
 
-        # check if any word from question exists in line
-        if any(word in line_lower for word in question_words):
-            matched_lines.append(line)
-
-    return "\n".join(matched_lines)
+    return ""
 
 
 # ==========================================
-# 4. ASK AI (WITH CONTEXT FROM TXT FILE)
+# 4. ASK AI (WITH CONTEXT)
 # ==========================================
 def ask_ai(question, context):
     prompt = f"""
@@ -65,9 +94,9 @@ Answer:
 # 5. MAIN LOOP
 # ==========================================
 def main():
-    knowledge = load_knowledge()
+    load_and_store_knowledge()
 
-    print("AI is ready. Type 'exit' to stop.\n")
+    print("\nAI is ready. Type 'exit' to stop.\n")
 
     while True:
         question = input("Ask: ")
@@ -76,7 +105,7 @@ def main():
             print("Goodbye!")
             break
 
-        context = retrieve_context(question, knowledge)
+        context = retrieve_context(question)
 
         if not context:
             context = "No relevant information found."

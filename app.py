@@ -3,19 +3,39 @@ import streamlit as st
 from dotenv import load_dotenv
 from groq import Groq
 import time
+# Import docx to read Word files
+from docx import Document 
 
 # Load environment variables
 load_dotenv()
 client = Groq()
 
 # ==========================================
-# LOAD KNOWLEDGE BASE (TXT FILE)
+# LOAD KNOWLEDGE BASE FROM FOLDER (DOCX FILES)
 # ==========================================
-def load_knowledge(file_path="knowledge.txt"):
-    if not os.path.exists(file_path):
-        return "Knowledge base file not found. Please create knowledge.txt."
-    with open(file_path, "r", encoding="utf-8") as f:
-        return f.read()
+def load_knowledge_from_folder(folder_path="pdffiles"):
+    if not os.path.exists(folder_path):
+        return f"Folder '{folder_path}' not found. Please create it and add your documents."
+    
+    combined_text = []
+    
+    # Loop through all files in the directory
+    for file_name in os.listdir(folder_path):
+        if file_name.endswith(".docx"):
+            file_path = os.path.join(folder_path, file_name)
+            try:
+                doc = Document(file_path)
+                # Extract text from every paragraph in the document
+                file_text = [p.text for p in doc.paragraphs if p.text.strip() != ""]
+                combined_text.append(f"--- DOCUMENT: {file_name} ---")
+                combined_text.extend(file_text)
+            except Exception as e:
+                combined_text.append(f"Error reading {file_name}: {str(e)}")
+                
+    if not combined_text:
+        return "No .docx files found in the 'pdffiles' folder."
+        
+    return "\n".join(combined_text)
 
 # ==========================================
 # RETRIEVE RELEVANT CONTEXT
@@ -33,42 +53,55 @@ def retrieve_context(question, knowledge_text):
     return "\n".join(matched_lines)
 
 # ==========================================
-# ASK AI
+# ASK AI (WITH ROLLING 5-MESSAGE HISTORY)
 # ==========================================
-def ask_ai(question, context):
-    prompt = f"""
+def ask_ai(question, context, chat_history):
+    system_prompt = f"""
 You are a helpful AI assistant.
-You must answer ONLY using the provided knowledge base.
-If the answer is not in the knowledge base, say:
-"I don't have this information in my knowledge base."
 
+You have access to two resources to answer the user:
+1. A KNOWLEDGE BASE (provided below) for facts, reports, and data compiled from lab documents.
+2. A CHAT HISTORY for conversational context (like tracking follow-up questions or what was just said).
+
+Rules:
+- Answer factual questions using ONLY the provided knowledge base.
+- If a question is about the ongoing conversation or past questions, look at the chat history.
+- If the answer cannot be found in either resource, say: "I don't have this information in my knowledge base."
 --------------------
 KNOWLEDGE BASE:
 {context}
 --------------------
-Question: {question}
-Answer:
 """
+
+    messages_payload = [
+        {"role": "system", "content": system_prompt}
+    ]
+
+    recent_history = chat_history[-5:]
+    
+    for msg in recent_history:
+        messages_payload.append({"role": msg["role"], "content": msg["content"]})
+        
+    messages_payload.append({"role": "user", "content": question})
+
     response = client.chat.completions.create(
         model="llama-3.3-70b-versatile",
-        messages=[{"role": "user", "content": prompt}]
+        messages=messages_payload
     )
     return response.choices[0].message.content
 
-# ==========================================
-# INITIALIZE MULTI-CHATROOM MEMORY
-# ==========================================
 # 1. Main storage container for all active chatrooms
 if "chat_rooms" not in st.session_state:
     st.session_state.chat_rooms = {
-        "Chat Room 1": []  # App starts out with one default room populated
+        "Chat Room 1": []
     }
 
 # 2. Tracking string mapping which room the user is currently viewing
 if "current_room" not in st.session_state:
     st.session_state.current_room = "Chat Room 1"
 
-knowledge = load_knowledge()
+# UPDATED: Load knowledge dynamically from your pdffiles directory
+knowledge = load_knowledge_from_folder("pdffiles")
 
 # ==========================================
 # SIDEBAR APPLICATION INTERFACE
@@ -76,25 +109,20 @@ knowledge = load_knowledge()
 with st.sidebar:
     st.title("💬 Chat Management")
     
-    # Text input box for custom chatroom names
     new_room_name = st.text_input("New Room Name", placeholder="e.g., Sales Data Chat")
     
-    # Button handler to initialize a new dictionary key entry
     if st.button("➕ Create New Chatroom", use_container_width=True):
         if new_room_name.strip() != "":
             name = new_room_name.strip()
             if name not in st.session_state.chat_rooms:
                 st.session_state.chat_rooms[name] = []
             st.session_state.current_room = name
-            st.rerun() # Forces Streamlit to instantly redraw the updated sidebar
+            st.rerun()
             
     st.write("---")
     st.subheader("Your Chatrooms")
     
-    # Radio buttons list out all keys present in the dictionary container
     room_options = list(st.session_state.chat_rooms.keys())
-    
-    # Find index of currently active room to keep UI choice aligned
     default_index = room_options.index(st.session_state.current_room) if st.session_state.current_room in room_options else 0
     
     selected_room = st.radio(
@@ -103,7 +131,6 @@ with st.sidebar:
         index=default_index
     )
     
-    # Update active tracking state if user clicks a different option selection
     if selected_room != st.session_state.current_room:
         st.session_state.current_room = selected_room
         st.rerun()
@@ -112,33 +139,30 @@ with st.sidebar:
 # MAIN WINDOW INTERFACE
 # ==========================================
 st.title(f"🤖 {st.session_state.current_room}")
-st.write(f"Active Session Context: `knowledge.txt` tracking module.")
+st.write(f"Active Session Context: `pdffiles/` folder tracking module.")
 
-# Extract the message history array mapped specifically to our current_room key string
 active_messages = st.session_state.chat_rooms[st.session_state.current_room]
 
-# Replay past chat elements belonging exclusively to this specific selected room
 for message in active_messages:
     with st.chat_message(message["role"]):
         st.write(message["content"])
 
-# Process live input responses
 if question := st.chat_input("Ask a question..."):
     
-    # 1. Append user input payload to the active room array wrapper
-    st.session_state.chat_rooms[st.session_state.current_room].append({"role": "user", "content": question})
     with st.chat_message("user"):
         st.write(question)
         
-    # 2. Extract contextual lines matching terms found inside input string
+    room_history = st.session_state.chat_rooms[st.session_state.current_room].copy()
+    st.session_state.chat_rooms[st.session_state.current_room].append({"role": "user", "content": question})
+        
     context = retrieve_context(question, knowledge)
     if not context:
         context = "No relevant information found."
         
-    with st.spinner("Analyzing Knowledge Base..."):
-        answer = ask_ai(question, context)
+    with st.spinner("Analyzing Lab Documents..."):
+        answer = ask_ai(question, context, room_history)
         
-    # 3. Append generated assistant reply payload directly to same active room array
     st.session_state.chat_rooms[st.session_state.current_room].append({"role": "assistant", "content": answer})
+    
     with st.chat_message("assistant"):
         st.write(answer)
